@@ -1,0 +1,35 @@
+# ---- Keil MDK 编译中间产物 ----
+Objects/
+Listings/
+DebugConfig/
+RTE/
+*.o
+*.d
+*.crf
+*.axf
+*.lnp
+*.dep
+*.map
+*.htm
+*.lst
+*.i
+*.sct
+*.iex
+*.tra
+*.build_log.htm
+
+# Keil 用户界面状态（每台机器不同）
+*.uvguix.*
+*.uvopt.bak
+*.uvprojx.bak
+
+# ---- 保留的东西（不要被上面的规则误伤）----
+!firmware/build/*.hex
+!firmware/PID旋翼自平衡杆.uvoptx
+
+# ---- 系统垃圾 ----
+Thumbs.db
+desktop.ini
+.DS_Store
+~$*
+*.tmp

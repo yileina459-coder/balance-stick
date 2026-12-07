@@ -1,0 +1,11 @@
+# 不让 git 改写这些文件的行尾/内容，避免 Windows 克隆后固件校验失败
+*.hex   -text
+*.bin   -text
+*.stl   binary
+*.mp4   binary
+*.jpg   binary
+*.png   binary
+*.pdf   binary
+*.docx  binary
+*.pptx  binary
+*.zip   binary

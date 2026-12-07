@@ -1,0 +1,492 @@
+/* 单电机旋翼平衡杆(竖直倒立摆)  STM32F103C8T6 寄存器版
+ * Keil MDK5, 系统时钟 72MHz(正点原子/野火模板默认)
+ * 依赖: 只需 stm32f10x.h + startup_stm32f10x_md.s + system_stm32f10x.c
+ *
+ * 接线:
+ *  PA0  -> TIM2_CH1 -> TB6612 PWMA
+ *  PA2  -> TB6612 AIN1
+ *  PA3  -> TB6612 AIN2
+ *  PA6  -> TB6612 STBY (高电平使能)
+ *  PB6  -> MPU6050 SCL
+ *  PB7  -> MPU6050 SDA
+ *  PC13 -> 板载LED(低电平亮)
+ *  TB6612 只用 A 通道: AO1/AO2 接单个 8520 电机, VM 接电池3.7V, VCC 接3.3V
+ */
+#include "stm32f10x.h"
+#include <stdint.h>
+
+/* 可选串口调试: 1=开启(USART1, PA9=TX, 115200), 0=关闭(程序行为完全不变) */
+#define UART_DEBUG  0
+
+/* 手势开关: 1=开启(上电后绕Y轴快甩一下才启动电机), 0=关闭(上电自动开始) */
+#define GESTURE_SWITCH  1
+#define GESTURE_THRESH  130.0f  /* 手势触发阈值(度/秒), 太敏感调大/甩不出调小 */
+
+volatile uint8_t g_mpu_addr = 0x68;   /* 当前I2C地址(自动识别0x68/0x69), Watch可看 */
+#define PWM_MAX     999u
+#define MAX_DUTY    999
+
+#define LOOP_DT     0.01f      /* 100Hz 控制周期 */
+#define FILT_ALPHA  0.98f      /* 互补滤波系数 */
+#define FALL_ANGLE  35.0f      /* 倾倒保护角度(度), 也是测 g_fall_ms 的终点 */
+#define OUT_ANGLE   20.0f      /* 出力门限: 偏离竖直超过这个角度就停 (学 RWIP 的 abs(angle)<20) */
+#define FALL_LIMIT  3.0f       /* 测 g_fall_ms 的起点角度 */
+
+/* ===== 调参用参数: 全部是变量, 可以在线改, 不用重新编译/烧录 =====
+ * 用法: Keil 点 Debug 运行起来后, 打开 View -> Watch 1,
+ *       把 g_k1 / g_k2 / g_ki / g_deadzone / g_target / g_angle / g_u 加进去,
+ *       勾上 View -> Periodic Window Update, 直接双击数值就能改, 电机立刻按新参数跑.
+ * 注意: 复位后参数回到这里的初值; 调好之后把最终数值抄回下面几行, 重新编译一次即可.
+ * 若越推越倒(发散), 把 g_k1/g_k2 同时取负, 或交换电机两根线. */
+volatile float g_k1        = 999.0f;   /* 角度反馈(P)   v2: 回到旧值作基准 */
+volatile float g_k2        = 0.0f;   /* 角速度反馈(D, 阻尼)  v2: 回到旧值; 8520 提速慢, 必须早给大油门 */
+volatile float g_ki        = 0.0f;    /* 积分   v4: 1.0->0.3, 左右都倒=没恒定偏置, 积分加大反而晃 */
+volatile int32_t g_deadzone = 0;    /* 起步油门(0~999): 电机开始转的最小占空比, v5 改成线性换算的起点 */
+volatile float g_target    = 0.0f;    /* 机械平衡角(度): v5 起由开机自校准写入, 这里只是默认值 */
+volatile uint32_t g_softstart_ms = 0u;/* 软启动时长(ms)  v2: 调参关闭 */
+
+volatile uint32_t g_ms = 0;
+float g_angle = 0.0f;
+float g_integ = 0.0f;
+float g_gyro_bias = 0.0f;
+float g_gyro_lp = 0.0f;
+volatile float g_u = 0.0f;        /* 调试: 当前控制输出(PWM量), Watch可看 */
+uint32_t g_start_ms = 0;
+volatile uint32_t g_fall_ms = 0;  /* 调试: 3°->35° 的下落时间(ms) */
+static uint8_t  s_fall_armed = 0;
+static uint8_t  s_fall_done  = 0;
+static uint32_t s_fall_t0    = 0;
+#if GESTURE_SWITCH
+volatile uint8_t g_gesture = 0;   /* 0=未启动, 1=已启动 */
+volatile float g_gy_dps = 0.0f;   /* 调试: Y轴角速度(度/秒), Watch可看 */
+volatile float g_gz_dps = 0.0f;   /* 调试: Z轴角速度(度/秒), Watch可看 */
+#endif
+
+static void delay_init(void)
+{
+    SysTick->LOAD = 72000u - 1u;
+    SysTick->VAL  = 0;
+    SysTick->CTRL = SysTick_CTRL_CLKSOURCE_Msk |
+                    SysTick_CTRL_TICKINT_Msk |
+                    SysTick_CTRL_ENABLE_Msk;
+}
+
+void SysTick_Handler(void)
+{
+    g_ms++;
+}
+
+static void i2c_delay(void)
+{
+    volatile uint32_t i;
+    for (i = 0; i < 30; i++) { __NOP(); }
+}
+
+static void gpio_init(void)
+{
+    RCC->APB2ENR |= RCC_APB2ENR_IOPAEN | RCC_APB2ENR_IOPBEN | RCC_APB2ENR_IOPCEN;
+
+    GPIOA->CRL &= ~(0xFu << 0);          /* PA0: 复用推挽(TIM2 PWM) */
+    GPIOA->CRL |=  (0xAu << 0);
+
+    GPIOA->CRL &= ~((0xFu << 8) | (0xFu << 12) | (0xFu << 24));
+    GPIOA->CRL |=  (0x2u << 8) | (0x2u << 12) | (0x2u << 24);   /* PA2/PA3/PA6 推挽 */
+
+    GPIOB->CRL &= ~((0xFu << 24) | (0xFu << 28));
+    GPIOB->CRL |=  (0x6u << 24) | (0x6u << 28);                  /* PB6/PB7 开漏 */
+
+    GPIOC->CRH &= ~(0xFu << 20);
+    GPIOC->CRH |=  (0x2u << 20);                                 /* PC13 LED */
+}
+
+static void tim2_pwm_init(void)
+{
+    RCC->APB1ENR |= RCC_APB1ENR_TIM2EN;
+    TIM2->PSC  = 7;                 /* 72MHz/8 = 9MHz */
+    TIM2->ARR  = PWM_MAX;           /* 9MHz/1000 = 9kHz */
+    TIM2->CCR1 = 0;
+    TIM2->CCMR1 = (TIM2->CCMR1 & ~TIM_CCMR1_OC1M) | (6u << 4) | TIM_CCMR1_OC1PE;
+    TIM2->CCER = TIM_CCER_CC1E;
+    TIM2->CR1  = TIM_CR1_ARPE | TIM_CR1_CEN;
+}
+
+#define SCL_H()   (GPIOB->BSRR = (1u << 6))
+#define SCL_L()   (GPIOB->BRR  = (1u << 6))
+#define SDA_H()   (GPIOB->BSRR = (1u << 7))
+#define SDA_L()   (GPIOB->BRR  = (1u << 7))
+#define SDA_IN()  ((GPIOB->IDR & (1u << 7)) ? 1u : 0u)
+
+static void i2c_start(void)
+{
+    SDA_H(); i2c_delay();
+    SCL_H(); i2c_delay();
+    SDA_L(); i2c_delay();
+    SCL_L(); i2c_delay();
+}
+
+static void i2c_stop(void)
+{
+    SDA_L(); i2c_delay();
+    SCL_H(); i2c_delay();
+    SDA_H(); i2c_delay();
+}
+
+static uint8_t i2c_write_byte(uint8_t d)
+{
+    uint8_t i, ack;
+    for (i = 0; i < 8; i++)
+    {
+        if (d & 0x80) SDA_H(); else SDA_L();
+        d <<= 1;
+        i2c_delay();
+        SCL_H(); i2c_delay(); SCL_L();
+    }
+    SDA_H(); i2c_delay();
+    SCL_H(); i2c_delay();
+    ack = (SDA_IN() == 0u) ? 1u : 0u;
+    SCL_L(); i2c_delay();
+    return ack;
+}
+
+static uint8_t i2c_read_byte(uint8_t ack)
+{
+    uint8_t i, d = 0;
+    SDA_H();
+    for (i = 0; i < 8; i++)
+    {
+        SCL_H(); i2c_delay();
+        d = (uint8_t)((d << 1) | SDA_IN());
+        SCL_L(); i2c_delay();
+    }
+    if (ack) SDA_L(); else SDA_H();
+    i2c_delay();
+    SCL_H(); i2c_delay(); SCL_L();
+    SDA_H();
+    return d;
+}
+
+static uint8_t mpu_write(uint8_t reg, uint8_t val)
+{
+    i2c_start();
+    if (!i2c_write_byte((uint8_t)(g_mpu_addr << 1))) { i2c_stop(); return 0; }
+    if (!i2c_write_byte(reg))                     { i2c_stop(); return 0; }
+    if (!i2c_write_byte(val))                     { i2c_stop(); return 0; }
+    i2c_stop();
+    return 1;
+}
+
+static uint8_t mpu_read(uint8_t reg, uint8_t *buf, uint8_t len)
+{
+    uint8_t i;
+    i2c_start();
+    if (!i2c_write_byte((uint8_t)(g_mpu_addr << 1)))        { i2c_stop(); return 0; }
+    if (!i2c_write_byte(reg))                                { i2c_stop(); return 0; }
+    i2c_start();
+    if (!i2c_write_byte((uint8_t)((g_mpu_addr << 1) | 1u)))  { i2c_stop(); return 0; }
+    for (i = 0; i < len - 1u; i++) buf[i] = i2c_read_byte(1);
+    buf[len - 1u] = i2c_read_byte(0);
+    i2c_stop();
+    return 1;
+}
+
+static uint8_t mpu_init(void)
+{
+    /* 自动识别 I2C 地址: 先试 0x68(AD0 低), 再试 0x69(AD0 高) */
+    uint8_t addr;
+    for (addr = 0x68; addr <= 0x69; addr++)
+    {
+        g_mpu_addr = addr;
+        if (mpu_write(0x6B, 0x00) &&   /* 唤醒 */
+            mpu_write(0x19, 0x00) &&   /* 采样率 */
+            mpu_write(0x1A, 0x01) &&   /* DLPF */
+            mpu_write(0x1B, 0x00) &&   /* 陀螺 ±250dps */
+            mpu_write(0x1C, 0x00))     /* 加速度 ±2g */
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static float fast_atan2(float y, float x);   /* 下面才定义 */
+
+/* 静止校准陀螺仪 X 轴零偏(约200ms), 上电前1秒保持杆竖直静止.
+ * 顺手把"此刻的倾角"记成机械竖直存进 g_target ——
+ * 这样传感器装歪了/零点不是0都不用手工填, 上电时怎么扶的就怎么算竖直. */
+static void gyro_calibrate(void)
+{
+    int32_t sum = 0;
+    float asum = 0.0f;
+    uint32_t i, t0, n = 0;
+    uint8_t b[6], a[6];
+    int16_t gx, ay, az;
+    float ang;
+
+    for (i = 0; i < 200; i++)
+    {
+        t0 = g_ms;
+        if (mpu_read(0x43, b, 6))
+        {
+            gx = (int16_t)((b[0] << 8) | b[1]);   /* 陀螺仪 X */
+            sum += gx;
+        }
+        if (mpu_read(0x3B, a, 6))
+        {
+            ay = (int16_t)((a[2] << 8) | a[3]);
+            az = (int16_t)((a[4] << 8) | a[5]);
+            asum += fast_atan2(ay / 16384.0f, az / 16384.0f) * 57.29578f;
+            n++;
+        }
+        while ((g_ms - t0) < 1u) { }
+    }
+    g_gyro_bias = (float)sum / 200.0f;
+
+    if (n > 100u)                        /* 读数够多才敢用 */
+    {
+        ang = asum / (float)n;
+        if (ang > -15.0f && ang < 15.0f) /* 只接受"接近竖直"的读数, 歪着上电就保持原值 */
+        {
+            g_target = ang;
+            g_angle  = ang;              /* 滤波器从这里起步, 避免上电瞬间跳一下 */
+        }
+    }
+}
+
+static float fast_atan2(float y, float x)
+{
+    float ay = (y < 0.0f) ? -y : y;
+    float ax = (x < 0.0f) ? -x : x;
+    float a, r, s;
+
+    if (ax > ay) a = ay / ax;
+    else         a = ax / ay;
+
+    s = a * a;
+    r = ((-0.0464964749f * s + 0.15931422f) * s - 0.327622764f) * s * a + a;
+    if (ay > ax) r = 1.57079637f - r;
+    if (x < 0.0f) r = 3.14159265f - r;
+    if (y < 0.0f) r = -r;
+    return r;
+}
+
+static void motor_output(float u)
+{
+    float a = (u < 0.0f) ? -u : u;
+    int32_t duty;
+    if (a > (float)MAX_DUTY) a = (float)MAX_DUTY;
+    duty = (int32_t)a;
+
+    if (u >= 0.0f) { GPIOA->BSRR = (1u << 2); GPIOA->BRR = (1u << 3); }
+    else           { GPIOA->BRR  = (1u << 2); GPIOA->BSRR = (1u << 3); }
+    TIM2->CCR1 = (uint16_t)duty;
+}
+
+static void motor_stop(void)
+{
+    GPIOA->BRR = (1u << 2) | (1u << 3);
+    TIM2->CCR1 = 0;
+}
+
+static void control_step(void)
+{
+    uint8_t b[14];
+    int16_t ay, az, gx;
+    float ayg, azg, acc_angle, gyro_dps, bias, u;
+    uint32_t elapsed;
+
+    if (!mpu_read(0x3B, b, 14)) { motor_stop(); return; }
+
+    ay = (int16_t)((b[2] << 8) | b[3]);
+    az = (int16_t)((b[4] << 8) | b[5]);
+    gx = (int16_t)((b[8] << 8) | b[9]);
+
+    /* X轴沿转轴方向: 绕X轴倾角 = atan2(ay, az), 角速度 = gx */
+    ayg = ay / 16384.0f;
+    azg = az / 16384.0f;
+    acc_angle = fast_atan2(ayg, azg) * 57.29578f;
+    gyro_dps = (gx - g_gyro_bias) / 131.0f;
+
+    g_angle = FILT_ALPHA * (g_angle + gyro_dps * LOOP_DT)
+            + (1.0f - FILT_ALPHA) * acc_angle;
+
+    /* 调试: 量"倒下有多快". 电机不转时把杆从竖直附近放开,
+     * 从 |角度|>3° 开始计时, 到 |角度|>35° 停止, 结果读 g_fall_ms(ms).
+     * 倒立摆时间常数 tau = (g_fall_ms/1000) / ln(35/3) = g_fall_ms/2457 秒 */
+    if (g_angle > 3.0f || g_angle < -3.0f)
+    {
+        if (s_fall_armed == 0u) { s_fall_armed = 1u; s_fall_t0 = g_ms; }
+        else if (s_fall_done == 0u && (g_angle > FALL_ANGLE || g_angle < -FALL_ANGLE))
+        {
+            g_fall_ms = g_ms - s_fall_t0;
+            s_fall_done = 1u;
+        }
+    }
+    else { s_fall_armed = 0u; s_fall_done = 0u; }
+
+    /* 出力门限(学 RWIP 的 if (abs(angle) < 20)): 偏出 20° 就别再猛推了.
+     * 这个角度已经救不回来, 继续推只会把积分顶到限幅, 扶正后电机还在猛转. */
+    if ((g_angle - g_target) > OUT_ANGLE || (g_angle - g_target) < -OUT_ANGLE)
+    {
+        motor_stop();
+        g_integ = 0.0f;
+        return;
+    }
+
+#if GESTURE_SWITCH
+    {
+        /* 手势: 沿Y轴从下往上快甩 >GESTURE_THRESH 启动, 反向甩停止 */
+        int16_t gy = (int16_t)((b[10] << 8) | b[11]);
+        int16_t gz = (int16_t)((b[12] << 8) | b[13]);
+        g_gy_dps = (float)gy / 131.0f;
+        g_gz_dps = (float)gz / 131.0f;   /* 仅观测用, 不参与手势判断 */
+        if (g_gy_dps > GESTURE_THRESH)
+        {
+            if (g_gesture == 0u) g_start_ms = g_ms;   /* 刚启动: 软启动从此刻重新计时 */
+            g_gesture = 1;
+        }
+        else if (g_gy_dps < -GESTURE_THRESH)  g_gesture = 0;
+        if (g_gesture == 0u)      { motor_stop(); g_integ = 0.0f; return; }
+    }
+#endif
+
+    bias = g_angle - g_target;      /* 目标角 = g_target 度(默认竖直=0度) */
+
+    g_gyro_lp = 0.7f * g_gyro_lp + 0.3f * gyro_dps;
+    u = g_k1 * bias + g_ki * g_integ + g_k2 * g_gyro_lp;
+
+    /* 积分 + 抗饱和: 只在"误差不大 且 输出没打满"时才累加.
+     * 杆倒下去时角度很大, 若继续积分会很快顶到限幅; 之后即使把杆扶正,
+     * 积分仍卡在限幅上 -> 电机会一直猛转. 所以大误差时直接清零. */
+    if (g_ki != 0.0f)
+    {
+        if (bias > 8.0f || bias < -8.0f)  g_integ = 0.0f;
+        else if (u < (float)MAX_DUTY && u > -(float)MAX_DUTY)
+        {
+            g_integ += bias * LOOP_DT;
+            if (g_integ >  200.0f) g_integ =  200.0f;
+            if (g_integ < -200.0f) g_integ = -200.0f;
+        }
+    }
+
+    /* 死区补偿(线性换算, 不再是"低于dz就硬给dz"的开关控制):
+     * 电机有起步 deadband, 小油门下不转, 所以把 |u| 从 [0,MAX] 映射到 [dz,MAX].
+     * 好处: 输出随误差连续变化. 旧写法在 |u|<dz 时恒输出 dz,
+     *       相当于 +/-dz 的开关器, 杆会在 dz/K1 度左右来回跳, 看着像"左右乱倒". */
+    if (u != 0.0f)
+    {
+        float a = (u < 0.0f) ? -u : u;
+        float dz = (float)g_deadzone;
+        if (a > (float)MAX_DUTY) a = (float)MAX_DUTY;
+        a = dz + ((float)MAX_DUTY - dz) * (a / (float)MAX_DUTY);
+        u = (u < 0.0f) ? -a : a;
+    }
+
+    /* 软启动: 前 g_softstart_ms 毫秒内, 输出上限从 0 线性涨到 40% */
+    elapsed = g_ms - g_start_ms;
+    if (elapsed < g_softstart_ms)
+    {
+        float limit = (float)MAX_DUTY * 0.4f * ((float)elapsed / (float)g_softstart_ms);
+        if (u >  limit) u =  limit;
+        if (u < -limit) u = -limit;
+    }
+
+    g_u = u;
+    motor_output(u);
+}
+
+#if UART_DEBUG
+static void uart_init(void)
+{
+    RCC->APB2ENR |= RCC_APB2ENR_IOPAEN | RCC_APB2ENR_USART1EN;
+    GPIOA->CRH &= ~(0xFu << 4);          /* PA9 复用推挽输出(TX) */
+    GPIOA->CRH |=  (0xBu << 4);
+    USART1->BRR = 0x271;                 /* 72MHz/115200 = 625 */
+    USART1->CR1 = USART_CR1_UE | USART_CR1_TE;
+}
+
+static void uart_putc(char c)
+{
+    while (!(USART1->SR & USART_SR_TXE)) { }
+    USART1->DR = (uint16_t)(uint8_t)c;
+}
+
+static void uart_puts(const char *s)
+{
+    while (*s) uart_putc(*s++);
+}
+
+static void uart_print_i(int32_t v)
+{
+    char b[12];
+    int i = 0;
+    uint32_t a = (v < 0) ? (uint32_t)(-v) : (uint32_t)v;
+    if (v < 0) uart_putc('-');
+    do { b[i++] = (char)('0' + (a % 10u)); a /= 10u; } while (a);
+    while (i) uart_putc(b[--i]);
+}
+
+static void uart_print_f(float f, int dec)
+{
+    int32_t ip;
+    if (f < 0.0f) { uart_putc('-'); f = -f; }
+    ip = (int32_t)f;
+    uart_print_i(ip);
+    if (dec > 0) {
+        uart_putc('.');
+        while (dec-- > 0) { f = (f - (float)ip) * 10.0f; ip = (int32_t)f; uart_putc((char)('0' + ip)); }
+    }
+}
+#endif
+
+int main(void)
+{
+    uint32_t last_run = 0, step = 0;
+#if UART_DEBUG
+    uint32_t last_dbg = 0;
+#endif
+
+    gpio_init();
+    delay_init();
+    tim2_pwm_init();
+    motor_stop();
+#if UART_DEBUG
+    uart_init();
+#endif
+
+    GPIOC->BSRR = (1u << 13);       /* LED 灭 */
+
+    if (!mpu_init())
+    {
+        while (1) { GPIOC->BRR = (1u << 13); }   /* 失败: LED 常亮 */
+    }
+
+    gyro_calibrate();               /* 此时保持杆竖直静止 */
+
+    GPIOA->BSRR = (1u << 6);        /* STBY=1, 使能驱动 */
+    g_start_ms = g_ms;
+
+    while (1)
+    {
+        if ((g_ms - last_run) < 10u) continue;   /* 每10ms一次, 100Hz */
+        last_run = g_ms;
+
+        control_step();
+
+#if UART_DEBUG
+        if ((g_ms - last_dbg) >= 50u)      /* 每50ms(20Hz)打印一次 */
+        {
+            last_dbg = g_ms;
+            uart_puts("ang=");  uart_print_f(g_angle, 1);
+            uart_puts("  gyro="); uart_print_f(g_gyro_lp, 1);
+            uart_puts("  pwm=");  uart_print_i((int32_t)(TIM2->CCR1));
+            uart_puts("\r\n");
+        }
+#endif
+
+        if (++step >= 50)           /* LED 心跳约2Hz */
+        {
+            step = 0;
+            GPIOC->ODR ^= (1u << 13);
+        }
+    }
+}
