@@ -33,3 +33,4 @@ desktop.ini
 .DS_Store
 ~$*
 *.tmp
+.commit-msg.txt
